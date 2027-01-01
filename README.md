@@ -10,7 +10,7 @@ With this launcher, you can:
 - Auto-Update - checks for Matcha updates on startup and when matcha is launched. If an update is available, it will be automatically downloaded after launching matcha.
 - Login Encryption - Encrypts your login credentials, then decrypts them at runtime. This increases account security and still allows you to use Matcha. NOTE: Refrain from closing matLauncher while Matcha is running, otherwise there may be encryption issues.
 
-FAQ:
+# FAQ:
 ### What is this?
 matLauncher is a custom launcher for [Matcha](https://matcha-latte.win). It introduces many useful features listed above.
 ### How do I use it?

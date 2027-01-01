@@ -16,6 +16,6 @@ matLauncher is a custom launcher for [Matcha](https://matcha-latte.win). It intr
 ### How do I use it?
 In order to use matLauncher, download the installer from [releases](https://github.com/citejonah/matLauncher/releases/tag/release). Once downloaded, open it. There is no other requirement.
 ### Why would I use this?
-This launcher has many uses, from basic features such as Auto-Launch to security features like login encryption. It is designed for people who need occasional assistance in using Matcha.
+This launcher has many uses, from basic features such as Auto-Launch to security features like login encryption. It is designed for people who want more from Matcha, or for people that need occasional assistance in using Matcha.
 ### I have Pro, but matLauncher downloads Standard instead.
 In order to fix this, navigate to the main page, then click on the account panel in the top right. From there, you can change your subscription type from "Standard" to "Pro." Note: This only changes the files that are downloaded, it does not give you access to Pro without purchasing it.

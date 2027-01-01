@@ -1,1 +1,19 @@
-
+{
+  "id": "upd-dad5a61e875c45b3",
+  "username": "vault",
+  "timestamp": "12/29/2026 02:48",
+  "avatar": "assets/announcements/profiles/vault.webp",
+  "pings": [
+    {
+      "type": "role",
+      "name": "Buyer",
+      "color": "#7B68EE"
+    },
+    {
+      "type": "role",
+      "name": "Pro",
+      "color": "#4F86F7"
+    }
+  ],
+  "content": "## Version:  [version-dad5a61e875c45b3](https://rdd.whatexpsare.online/?channel=LIVE&binaryType=WindowsPlayer&version-dad5a61e875c45b3)\n## Changelogs\n### General\n- Updated to the latest version"
+}

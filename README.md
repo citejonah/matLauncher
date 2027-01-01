@@ -19,3 +19,5 @@ In order to use matLauncher, download the installer from [releases](https://gith
 This launcher has many uses, from basic features such as Auto-Launch to security features like login encryption. It is designed for people who want more from Matcha, or for people that need occasional assistance in using Matcha.
 ### I have Pro, but matLauncher downloads Standard instead.
 In order to fix this, navigate to the main page, then click on the account panel in the top right. From there, you can change your subscription type from "Standard" to "Pro." Note: This only changes the files that are downloaded, it does not give you access to Pro without purchasing it.
+### I disabled login encryption and it logged me out
+Log back in in via Loader or matLauncher

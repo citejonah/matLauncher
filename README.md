@@ -1,6 +1,6 @@
 # matLauncher
 **Report bugs [Here](https://github.com/citejonah/matLauncher/issues)**  
-A launcher for [Matcha](https://matcha-latte.win) that includes better support.
+A QoL launcher for [Matcha](https://matcha-latte.win)
 With this launcher, you can:
 - Potentially use special characters in your user/pass (LIMIT TO ./)
 - Download updates in the launcher

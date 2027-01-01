@@ -1,6 +1,7 @@
 import ctypes
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from PIL import Image, ImageDraw
@@ -86,6 +88,7 @@ ACCOUNTS_AUTH_FILE = ACCOUNT_DATA_DIR / "auth.exe"
 
 ANN_DIR = ASSETS_DIR / "announcements"
 PROFILES_DIR = ANN_DIR / "profiles"
+ANN_CACHE_DIR = ANN_DIR / "cache"
 LOGO_PATH = ASSETS_DIR / "logo_transparency.png"
 
 CRYPTO_HELPER_DIR = APP_DIR / "helper"
@@ -128,9 +131,15 @@ ISP_ERROR_MSG = "ERROR: Could not connect to download site. Is your ISP blocking
 TARGET_EXES = ("usermode.exe", "app.exe")
 REQUIRED_APP_EXES = ("usermode.exe", "app.exe", "map.exe")
 ROBLOX_EXE = "RobloxPlayerBeta.exe"
-SINGLE_INSTANCE_EXES = ("matLauncher.exe")
+SINGLE_INSTANCE_EXES = ("matLauncher.exe",)
 
 ALLOWED_IMAGE_EXTS = {".png", ".ico", ".jpg", ".jpeg", ".webp"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
+
+MAIN_WINDOW_SIZE = (680, 450)
+ANN_WINDOW_SIZE = (940, 680)
+SETUP_WINDOW_SIZE = (640, 480)
 
 
 def get_channel(subscription: str) -> str:
@@ -892,6 +901,7 @@ def ensure_dirs():
         ACCOUNT_DATA_DIR,
         ANN_DIR,
         PROFILES_DIR,
+        ANN_CACHE_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -913,6 +923,7 @@ def load_config() -> dict:
         "encrypt_login": False,
         "last_account_user": "",
         "exclusion_prompt_done": False,
+        "allow_window_resize": False,
     }
     if CONFIG_PATH.exists():
         try:
@@ -925,6 +936,7 @@ def load_config() -> dict:
         defaults["subscription"] = "Standard"
     if defaults.get("tray_icon_mode") not in ("logo", "account", "custom"):
         defaults["tray_icon_mode"] = "logo"
+    defaults["allow_window_resize"] = bool(defaults.get("allow_window_resize", False))
     return defaults
 
 
@@ -1224,6 +1236,22 @@ def download_if_missing(rel_path: str, local_path: Path):
         pass
 
 
+def ensure_logo_downloaded() -> bool:
+    if LOGO_PATH.exists() and LOGO_PATH.is_file() and LOGO_PATH.stat().st_size > 0:
+        pm = QPixmap(str(LOGO_PATH))
+        if not pm.isNull():
+            return True
+    try:
+        r = requests.get(GITHUB_RAW_BASE + "assets/logo_transparency.png", headers={"Cache-Control": "no-cache"}, timeout=12)
+        r.raise_for_status()
+        if r.content:
+            atomic_write_bytes(LOGO_PATH, r.content)
+            return True
+    except Exception:
+        pass
+    return LOGO_PATH.exists() and LOGO_PATH.is_file() and LOGO_PATH.stat().st_size > 0
+
+
 def fetch_remote_version() -> str:
     r = requests.get(GITHUB_RAW_BASE + "assets/app/version.txt", headers={"Cache-Control": "no-cache"}, timeout=8)
     r.raise_for_status()
@@ -1266,17 +1294,176 @@ def _download_json_file(rel_path: str, local_path: Path) -> list:
                 for key in ("announcements", "updates", "items"):
                     if isinstance(loaded.get(key), list):
                         return loaded[key]
+                # A single announcement/update posted as one bare object rather than
+                # wrapped in a list, e.g. {"id": ..., "username": ..., "content": ...}.
+                if any(k in loaded for k in ("content", "username", "timestamp", "id")):
+                    return [loaded]
         except Exception:
             pass
     return []
 
 
+def _is_safe_http_url(url: str) -> bool:
+    try:
+        parsed = urlparse((url or "").strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def _format_inline_discord_md(escaped: str) -> str:
+    def _link_sub(m: re.Match) -> str:
+        label, url = m.group(1), html.unescape(m.group(2))
+        if not _is_safe_http_url(url):
+            return label
+        return f'<a href="{html.escape(url, quote=True)}">{label}</a>'
+
+    escaped = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", _link_sub, escaped)
+    escaped = re.sub(r"\*\*\*(.+?)\*\*\*", r"<b><i>\1</i></b>", escaped)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"__(.+?)__", r"<u>\1</u>", escaped)
+    escaped = re.sub(r"~~(.+?)~~", r"<s>\1</s>", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", escaped)
+    escaped = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"<i>\1</i>", escaped)
+    escaped = re.sub(
+        r"\|\|(.+?)\|\|",
+        r"<span style='background:#3A3F4A;color:#ECEFF4;padding:0 4px;border-radius:3px;'>\1</span>",
+        escaped,
+    )
+    return escaped
+
+
+def _discord_md_to_qt_html(text: str) -> str:
+    if not text:
+        return ""
+
+    code_blocks: list[str] = []
+    inline_codes: list[str] = []
+
+    def _save_block(match: re.Match) -> str:
+        code = html.escape(match.group(1).strip("\r\n"))
+        code_blocks.append(
+            f"<pre style='background:#12141C;border:1px solid #2B3040;border-radius:8px;"
+            f"padding:8px;font-family:Consolas,monospace;white-space:pre-wrap;'>{code}</pre>"
+        )
+        return f"\x00CODEBLOCK{len(code_blocks) - 1}\x00"
+
+    def _save_inline(match: re.Match) -> str:
+        code = html.escape(match.group(1))
+        inline_codes.append(
+            f"<code style='background:#12141C;padding:1px 5px;border-radius:4px;"
+            f"font-family:Consolas,monospace;'>{code}</code>"
+        )
+        return f"\x00INLINECODE{len(inline_codes) - 1}\x00"
+
+    text = re.sub(r"```(?:[a-zA-Z0-9_-]+\n)?(.*?)```", _save_block, text, flags=re.DOTALL)
+    text = re.sub(r"`([^`\n]+)`", _save_inline, text)
+
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    quote_buf: list[str] = []
+
+    def _flush_quote():
+        if quote_buf:
+            q_html = "<br>".join(quote_buf)
+            out_lines.append(
+                f"<div style='border-left:3px solid #5865F2;padding-left:10px;color:#C5CDD9;'>{q_html}</div>"
+            )
+            quote_buf.clear()
+
+    for raw_line in lines:
+        escaped = html.escape(raw_line)
+
+        if raw_line.startswith("> "):
+            quote_buf.append(_format_inline_discord_md(escaped[2:]))
+            continue
+        _flush_quote()
+
+        if raw_line.startswith("### "):
+            out_lines.append(
+                f"<div style='font-size:14px;font-weight:700;margin:4px 0 2px;'>{_format_inline_discord_md(escaped[4:])}</div>"
+            )
+        elif raw_line.startswith("## "):
+            out_lines.append(
+                f"<div style='font-size:16px;font-weight:700;margin:5px 0 2px;'>{_format_inline_discord_md(escaped[3:])}</div>"
+            )
+        elif raw_line.startswith("# "):
+            out_lines.append(
+                f"<div style='font-size:18px;font-weight:700;margin:6px 0 3px;'>{_format_inline_discord_md(escaped[2:])}</div>"
+            )
+        elif raw_line.startswith("-# "):
+            out_lines.append(f"<div style='font-size:11px;color:#9BA4B4;'>{_format_inline_discord_md(escaped[3:])}</div>")
+        elif re.match(r"^\s*[-*]\s+", raw_line):
+            item = re.sub(r"^\s*[-*]\s+", "", escaped)
+            out_lines.append(f"• {_format_inline_discord_md(item)}")
+        else:
+            out_lines.append(_format_inline_discord_md(escaped))
+
+    _flush_quote()
+    rendered = "<br>".join(out_lines)
+
+    for idx, block_html in enumerate(code_blocks):
+        rendered = rendered.replace(f"\x00CODEBLOCK{idx}\x00", block_html)
+    for idx, code_html in enumerate(inline_codes):
+        rendered = rendered.replace(f"\x00INLINECODE{idx}\x00", code_html)
+    return rendered
+
+
+def _cache_announcement_media(url: str) -> Path | None:
+    if not _is_safe_http_url(url):
+        return None
+    ANN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    ext = Path(urlparse(url).path).suffix.lower()
+    if ext not in IMAGE_EXTS:
+        ext = ".bin"
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+    dest = ANN_CACHE_DIR / f"{digest}{ext}"
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    try:
+        with requests.get(url, stream=True, timeout=12) as resp:
+            resp.raise_for_status()
+            buf = bytearray()
+            for chunk in resp.iter_content(65536):
+                if chunk:
+                    buf.extend(chunk)
+                    if len(buf) > 8 * 1024 * 1024:
+                        return None
+            if not buf:
+                return None
+            atomic_write_bytes(dest, bytes(buf))
+            return dest
+    except Exception:
+        return None
+
+
+def _prefetch_announcement_media(items: list) -> None:
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for att in item.get("attachments") or []:
+            if isinstance(att, dict):
+                url = str(att.get("url") or "").strip()
+                ctype = str(att.get("content_type") or "").lower()
+                ext = Path(urlparse(url).path).suffix.lower()
+                if ctype.startswith("image/") or ext in IMAGE_EXTS:
+                    _cache_announcement_media(url)
+        for emb in item.get("embeds") or []:
+            if not isinstance(emb, dict):
+                continue
+            for key in ("image", "thumbnail"):
+                raw = emb.get(key)
+                url = raw.get("url", "") if isinstance(raw, dict) else str(raw or "")
+                if url:
+                    _cache_announcement_media(url.strip())
+
+
 def fetch_announcements_data() -> dict:
     ensure_dirs()
+    ensure_logo_downloaded()
     for rel, dest in (
-        ("assets/logo_transparency.png", LOGO_PATH),
-        ("assets/announcements/vault.webp", ANN_DIR / "vault.webp"),
-        ("assets/announcements/vain.webp", ANN_DIR / "vain.webp"),
+        ("assets/announcements/profiles/vault.webp", PROFILES_DIR / "vault.webp"),
+        ("assets/announcements/profiles/vain.webp", PROFILES_DIR / "vain.webp"),
     ):
         download_if_missing(rel, dest)
 
@@ -1288,16 +1475,22 @@ def fetch_announcements_data() -> dict:
         try:
             cached = json.loads(STATUS_CACHE.read_text(encoding="utf-8"))
             if isinstance(cached, dict):
-                return {
+                out = {
                     "updates": cached.get("updates", []),
                     "announcements": cached.get("announcements", []),
                     "raw_gist": "",
                 }
+                _prefetch_announcement_media(out["announcements"])
+                _prefetch_announcement_media(out["updates"])
+                return out
         except Exception:
             pass
 
+    _prefetch_announcement_media(announcements)
+    _prefetch_announcement_media(updates)
     atomic_write_bytes(STATUS_CACHE, json.dumps(out, indent=2).encode("utf-8"))
     return out
+
 
 BOOTSTRAP_FILES: tuple[tuple[str, Path, str | None], ...] = (
     ("assets/logo_transparency.png", LOGO_PATH, None),
@@ -1420,6 +1613,45 @@ class FixArticleCard(QFrame):
         if event.button() == Qt.MouseButton.LeftButton and self.on_select:
             self.on_select(self.fix)
         super().mouseReleaseEvent(event)
+
+
+class ReplySpineWidget(QWidget):
+    """Draws the Discord-style L-shaped reply connector line from above the avatar to the reply row."""
+
+    def __init__(self, color: str = "#6B7280", parent: QWidget | None = None):
+        super().__init__(parent)
+        self._color = QColor(color)
+        self.setFixedSize(36, 20)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_color(self, color: str):
+        self._color = QColor(color)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        pen = QPen(self._color)
+        pen.setWidthF(2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+
+        # Center X aligns with the 28px avatar below (14px + left margin offset)
+        x_start = 18.0
+        y_bottom = float(self.height())
+        y_curve = 9.0
+        radius = 6.0
+        x_end = float(self.width()) - 2.0
+
+        path = QPainterPath()
+        path.moveTo(x_start, y_bottom)
+        path.lineTo(x_start, y_curve + radius)
+        path.quadTo(x_start, y_curve, x_start + radius, y_curve)
+        path.lineTo(x_end, y_curve)
+        painter.drawPath(path)
+        painter.end()
 
 
 class AccountLoginDialog(QDialog):
@@ -1820,6 +2052,7 @@ class WorkerSignals(QObject):
     require_relogin = Signal(str)
     announcements_ready = Signal()
     exclusion_check_done = Signal(bool)
+    logo_ready = Signal()
 
 
 # main wnd
@@ -1838,6 +2071,7 @@ class MatLauncherWindow(QMainWindow):
         self.signals.require_relogin.connect(self._handle_require_relogin)
         self.signals.announcements_ready.connect(self._populate_announcements_lists)
         self.signals.exclusion_check_done.connect(self._on_exclusion_check_done)
+        self.signals.logo_ready.connect(self._apply_theme)
 
         self.setWindowTitle("matLauncher")
         self.account_popup: AccountPopup | None = None
@@ -1869,8 +2103,6 @@ class MatLauncherWindow(QMainWindow):
 
         self.announcements_data = {"updates": [], "announcements": [], "raw_gist": ""}
         self._in_announcements = False
-        self._pre_ann_size: tuple[int, int] | None = None
-        self._ann_target_size: tuple[int, int] | None = None
         self._force_exit = False
         self._active_anims: list[QPropertyAnimation] = []
         self._resize_anim: QPropertyAnimation | None = None
@@ -1897,10 +2129,10 @@ class MatLauncherWindow(QMainWindow):
 
         if self.cfg.get("setup_complete", False):
             self.stack.setCurrentWidget(self.main_page)
-            self.resize(680, 450)
+            self._apply_window_size_policy(*MAIN_WINDOW_SIZE)
         else:
             self.stack.setCurrentWidget(self.setup_page)
-            self.resize(640, 480)
+            self._apply_window_size_policy(*SETUP_WINDOW_SIZE)
             self._refresh_step_locks()
 
         self._set_download_error_notice_visible(False, animate=False)
@@ -1908,14 +2140,7 @@ class MatLauncherWindow(QMainWindow):
         if CRYPTO_HELPER_EXE.exists() and not verify_crypto_helper_sha256(CRYPTO_HELPER_EXE):
             terminate_launcher_immediately(self, "A security check failed on startup.")
 
-        is_first_launch = not self.cfg.get("setup_complete", False)
-        if is_first_launch or not (
-            LOGO_PATH.exists()
-            and APP_VERSION_FILE.exists()
-            and (PROFILES_DIR / "vain.webp").exists()
-            and (PROFILES_DIR / "vault.webp").exists()
-        ):
-            threading.Thread(target=ensure_first_launch_assets, daemon=True).start()
+        threading.Thread(target=self._bootstrap_logo_and_assets, daemon=True).start()
 
         migrate_legacy_accounts()
         self._audit_base_auth_on_startup()
@@ -1927,6 +2152,32 @@ class MatLauncherWindow(QMainWindow):
                 save_config(self.cfg)
             else:
                 QTimer.singleShot(250, self._check_exclusion_async_for_prompt)
+
+    def _bootstrap_logo_and_assets(self):
+        if ensure_logo_downloaded():
+            self.signals.logo_ready.emit()
+        is_first_launch = not self.cfg.get("setup_complete", False)
+        if is_first_launch or not (
+            APP_VERSION_FILE.exists()
+            and (PROFILES_DIR / "vain.webp").exists()
+            and (PROFILES_DIR / "vault.webp").exists()
+        ):
+            ensure_first_launch_assets()
+
+    def _apply_window_size_policy(self, w: int, h: int):
+        resizable = bool(self.cfg.get("allow_window_resize", False))
+        if resizable:
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
+            self.resize(w, h)
+        else:
+            self.setFixedSize(w, h)
+
+    def _toggle_allow_window_resize(self, checked: bool):
+        self.cfg["allow_window_resize"] = bool(checked)
+        save_config(self.cfg)
+        target_w, target_h = ANN_WINDOW_SIZE if self._in_announcements else MAIN_WINDOW_SIZE
+        self._apply_window_size_policy(target_w, target_h)
 
     def _live_account_popup(self) -> AccountPopup | None:
         popup = self.account_popup
@@ -1953,10 +2204,7 @@ class MatLauncherWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         popup = self._live_account_popup()
-        if (
-            event.type() == QEvent.Type.MouseButtonPress
-            and popup is not None
-        ):
+        if event.type() == QEvent.Type.MouseButtonPress and popup is not None:
             try:
                 if not popup.isVisible():
                     return super().eventFilter(obj, event)
@@ -2097,6 +2345,7 @@ class MatLauncherWindow(QMainWindow):
         self.cfg["setup_complete"] = False
         save_config(self.cfg)
         self.stack.setCurrentWidget(self.setup_page)
+        self._apply_window_size_policy(*SETUP_WINDOW_SIZE)
         self._refresh_step_locks()
         QMessageBox.warning(self, "Sign In Required", message)
 
@@ -2141,9 +2390,10 @@ class MatLauncherWindow(QMainWindow):
             self._launch_failed = False
             self.launch_btn.setText("Stop")
             self.launch_btn.setStyleSheet(
-                "background: #B91C1C; color: #FFFFFF; border: none; border-radius: 8px; "
-                "padding: 7px 14px; font-weight: 700;"
+                "background: #B91C1C; color: #FFFFFF; border: none; border-radius: 10px; "
+                "padding: 8px 16px; font-weight: 700;"
             )
+            self.launch_btn.glow.setColor(QColor("#B91C1C"))
             self._session_timer.start()
             self._set_verbose(self.launch_status, f"{exe_name} is running.")
         else:
@@ -2318,15 +2568,27 @@ class MatLauncherWindow(QMainWindow):
     def _smooth_resize(self, target_w: int, target_h: int, duration: int = 210):
         if self._resize_anim:
             self._resize_anim.stop()
+        resizable = bool(self.cfg.get("allow_window_resize", False))
+        if not resizable:
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
         start_size = self.size()
         end_size = start_size.__class__(target_w, target_h)
         if start_size == end_size:
+            if not resizable:
+                self.setFixedSize(target_w, target_h)
             return
         anim = QPropertyAnimation(self, b"size", self)
         anim.setDuration(duration)
         anim.setStartValue(start_size)
         anim.setEndValue(end_size)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _done():
+            if not bool(self.cfg.get("allow_window_resize", False)):
+                self.setFixedSize(target_w, target_h)
+
+        anim.finished.connect(_done)
         anim.start()
         self._resize_anim = anim
 
@@ -2496,7 +2758,14 @@ class MatLauncherWindow(QMainWindow):
             QTabBar::tab {{ color: {muted}; padding: 8px 16px; border-bottom: 2px solid transparent; }}
             QTabBar::tab:selected {{ color: {fg}; border-bottom-color: {tint}; }}
         """)
-        self.launch_btn.glow.setColor(QColor(tint))
+        if self._launch_session_active:
+            self.launch_btn.glow.setColor(QColor("#B91C1C"))
+            self.launch_btn.setStyleSheet(
+                "background: #B91C1C; color: #FFFFFF; border: none; border-radius: 10px; "
+                "padding: 8px 16px; font-weight: 700;"
+            )
+        else:
+            self.launch_btn.glow.setColor(QColor(tint))
 
         logo_pm = load_logo_pixmap(24)
         for lbl in (self.setup_logo, self.main_logo):
@@ -2678,7 +2947,7 @@ class MatLauncherWindow(QMainWindow):
         self.cfg["setup_complete"] = True
         save_config(self.cfg)
         self._transition_stack(self.stack, self.main_page)
-        self._smooth_resize(max(self.width(), 620), max(self.height(), 390), duration=220)
+        self._smooth_resize(*MAIN_WINDOW_SIZE, duration=220)
 
     def _start_step1(self):
         with self._state_lock:
@@ -2730,7 +2999,7 @@ class MatLauncherWindow(QMainWindow):
         self.cfg["setup_complete"] = True
         save_config(self.cfg)
         self._transition_stack(self.stack, self.main_page)
-        self._smooth_resize(max(self.width(), 620), max(self.height(), 390), duration=220)
+        self._smooth_resize(*MAIN_WINDOW_SIZE, duration=220)
 
     # main pg
     def _build_main_page(self):
@@ -2902,6 +3171,11 @@ class MatLauncherWindow(QMainWindow):
         auto_row.addWidget(self.auto_mode_combo)
         auto_row.addStretch()
         sc_lay.addLayout(auto_row)
+
+        self.allow_resize_chk = QCheckBox("Allow window resizing")
+        self.allow_resize_chk.setChecked(bool(self.cfg.get("allow_window_resize", False)))
+        self.allow_resize_chk.toggled.connect(self._toggle_allow_window_resize)
+        sc_lay.addWidget(self.allow_resize_chk)
 
         excl_row = QHBoxLayout()
         excl_row.addWidget(QLabel("Antivirus exclusion"))
@@ -3173,23 +3447,12 @@ class MatLauncherWindow(QMainWindow):
             self.fixes_stack.setCurrentIndex(0)
 
         if idx == 2 and not self._in_announcements:
-            self._pre_ann_size = (self.width(), self.height())
-            target_w, target_h = max(self.width(), 940), max(self.height(), 680)
-            self._ann_target_size = (target_w, target_h)
             self._in_announcements = True
-            self._smooth_resize(target_w, target_h, duration=220)
+            self._smooth_resize(*ANN_WINDOW_SIZE, duration=220)
             threading.Thread(target=self._load_announcements_async, daemon=True).start()
         elif prev_idx == 2 and idx != 2 and self._in_announcements:
             self._in_announcements = False
-            if self._pre_ann_size:
-                orig_w, orig_h = self._pre_ann_size
-                if self._ann_target_size is None or (
-                    self.width() <= self._ann_target_size[0] + 16
-                    and self.height() <= self._ann_target_size[1] + 16
-                ):
-                    self._smooth_resize(orig_w, orig_h, duration=200)
-            self._pre_ann_size = None
-            self._ann_target_size = None
+            self._smooth_resize(*MAIN_WINDOW_SIZE, duration=200)
 
     def _toggle_launch_pip(self):
         if self.launch_pip:
@@ -3489,6 +3752,8 @@ class MatLauncherWindow(QMainWindow):
                 return
         self.cfg["tray_icon_mode"] = mode
         save_config(self.cfg)
+        if mode == "logo":
+            threading.Thread(target=lambda: (ensure_logo_downloaded(), self.signals.logo_ready.emit()), daemon=True).start()
         self._apply_theme()
 
     def _choose_custom_tray_icon(self):
@@ -3623,27 +3888,267 @@ class MatLauncherWindow(QMainWindow):
         self.announcements_data = fetch_announcements_data()
         self.signals.announcements_ready.emit()
 
+    @staticmethod
+    def _make_reply_arrow_pixmap(size: int = 14, color: str = "#B5BAC1") -> QPixmap:
+        """Draws a curved Discord-like reply arrow pointing left/back."""
+        s = size * 3
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        stroke = max(2, s // 9)
+
+        # Shaft going right then curving down-left
+        draw.line([(s * 0.24, s * 0.45), (s * 0.76, s * 0.45)], fill=color, width=stroke)
+        draw.arc(
+            [s * 0.54, s * 0.45, s * 0.90, s * 0.86],
+            start=270,
+            end=90,
+            fill=color,
+            width=stroke,
+        )
+        draw.line([(s * 0.54, s * 0.86), (s * 0.74, s * 0.86)], fill=color, width=stroke)
+
+        # Arrowhead pointing left
+        draw.polygon(
+            [
+                (s * 0.12, s * 0.45),
+                (s * 0.42, s * 0.22),
+                (s * 0.42, s * 0.68),
+            ],
+            fill=color,
+        )
+        return pil_to_qpixmap(img).scaled(
+            size,
+            size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+
+    @staticmethod
+    def _make_circular_pixmap(pm: QPixmap, size: int) -> QPixmap:
+        if pm.isNull():
+            return QPixmap()
+        scaled = pm.scaled(
+            size,
+            size,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        out = QPixmap(size, size)
+        out.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        clip = QPainterPath()
+        clip.addEllipse(0, 0, float(size), float(size))
+        painter.setClipPath(clip)
+        x = (size - scaled.width()) // 2
+        y = (size - scaled.height()) // 2
+        painter.drawPixmap(x, y, scaled)
+        painter.end()
+        return out
+
+    @staticmethod
+    def _load_pixmap_any(path: Path) -> QPixmap:
+        """Load an image via Pillow first (it bundles its own WebP decoder), falling
+        back to QPixmap for formats Qt reads natively. Packaged Qt builds frequently
+        lack the WebP plugin, which makes QPixmap silently return a null image even
+        though the file on disk is perfectly valid."""
+        try:
+            with Image.open(path) as img:
+                img.load()
+                return pil_to_qpixmap(img)
+        except Exception:
+            return QPixmap(str(path))
+
+    def _load_profile_pixmap(self, username: str, size: int = 28) -> QPixmap:
+        clean = (username or "").strip().lower()
+        tint = self.cfg.get("tint", "#8E44AD")
+        if clean:
+            for folder in (PROFILES_DIR, ANN_DIR):
+                for ext in (".webp", ".png", ".jpg", ".jpeg"):
+                    candidate = folder / f"{clean}{ext}"
+                    if not (candidate.exists() and candidate.is_file()):
+                        continue
+                    raw = self._load_pixmap_any(candidate)
+                    if raw.isNull():
+                        continue
+                    circ = self._make_circular_pixmap(raw, size)
+                    if not circ.isNull():
+                        return circ
+        return self._make_circular_pixmap(make_avatar_pixmap(size, tint), size)
+
+    def _resolve_reply_target(self, item: dict, all_items: list[dict]) -> tuple[bool, str, str]:
+        """
+        Returns (is_unknown, target_username, display_text).
+        Supports item["reply"] or item["reply_to"] as:
+          - dict: {"id": "...", "username": "...", "unknown": bool, "mode": "unknown"|"message"}
+          - str: message id, username, or "unknown"
+        """
+        reply_spec = item.get("reply")
+        if reply_spec is None:
+            reply_spec = item.get("reply_to")
+        if not reply_spec:
+            return False, "", ""
+
+        explicit_unknown = False
+        target_id = ""
+        target_user = ""
+
+        if isinstance(reply_spec, dict):
+            mode = str(reply_spec.get("mode") or "").strip().lower()
+            explicit_unknown = bool(reply_spec.get("unknown")) or mode in ("unknown", "deleted", "missing")
+            target_id = str(reply_spec.get("id") or reply_spec.get("message_id") or "").strip()
+            target_user = str(reply_spec.get("username") or reply_spec.get("author") or "").strip()
+        elif isinstance(reply_spec, str):
+            raw = reply_spec.strip()
+            if raw.lower() in ("unknown", "deleted", "missing"):
+                explicit_unknown = True
+            else:
+                target_id = raw
+                target_user = raw
+        else:
+            return True, "Unknown", "Original message could not be loaded"
+
+        if explicit_unknown:
+            return True, "Unknown", "Original message could not be loaded"
+
+        # Build lookup maps (current list first, then both lists)
+        by_id: dict[str, dict] = {}
+        by_user: dict[str, dict] = {}
+        combined = list(all_items)
+        for key in ("announcements", "updates"):
+            for entry in self.announcements_data.get(key, []):
+                if isinstance(entry, dict):
+                    combined.append(entry)
+
+        for entry in combined:
+            eid = str(entry.get("id") or entry.get("message_id") or "").strip()
+            euser = str(entry.get("username") or "").strip()
+            if eid and eid not in by_id:
+                by_id[eid] = entry
+            if euser and euser.lower() not in by_user:
+                by_user[euser.lower()] = entry
+
+        matched = None
+        if target_id and target_id in by_id:
+            matched = by_id[target_id]
+        elif target_user and target_user.lower() in by_user:
+            matched = by_user[target_user.lower()]
+
+        if matched is None:
+            return True, target_user or "Unknown", "Original message could not be loaded"
+
+        resolved_user = str(matched.get("username") or target_user or "User").strip()
+        raw_preview = re.sub(r"\s+", " ", str(matched.get("content") or "")).strip()
+        if len(raw_preview) > 90:
+            raw_preview = raw_preview[:87].rstrip() + "…"
+        preview = raw_preview or "Attachment"
+        return False, resolved_user, preview
+
     def _populate_announcements_lists(self):
+        dark = self.cfg.get("theme", "dark") == "dark"
+        spine_color = "#6E7687" if dark else "#9AA3B2"
+        muted_color = "#9BA4B4" if dark else "#5C6675"
+
         for area, key in ((self.upd_area, "updates"), (self.annc_area, "announcements")):
             container = QWidget()
             lay = QVBoxLayout(container)
             lay.setSpacing(8)
-            items = self.announcements_data.get(key, [])
+            items = [x for x in self.announcements_data.get(key, []) if isinstance(x, dict)]
+
             if not items and key == "announcements" and self.announcements_data.get("raw_gist"):
                 lbl = QLabel(self.announcements_data["raw_gist"])
                 lbl.setWordWrap(True)
                 lay.addWidget(lbl)
+
             for item in items:
-                if not isinstance(item, dict):
-                    continue
                 card = QFrame()
                 card.setProperty("class", "card")
                 cl = QVBoxLayout(card)
-                hdr = QLabel(
-                    f"<b>{item.get('username', 'User')}</b>  "
-                    f"<span style='color:#9BA4B4'>{item.get('timestamp', '')}</span>"
-                )
-                cl.addWidget(hdr)
+                cl.setSpacing(6)
+
+                has_reply = ("reply" in item and item["reply"]) or ("reply_to" in item and item["reply_to"])
+                author_name = str(item.get("username", "User"))
+                timestamp_str = str(item.get("timestamp", ""))
+
+                if has_reply:
+                    is_unknown, reply_user, reply_preview = self._resolve_reply_target(item, items)
+
+                    # Top reply row: L-spine + replied-to avatar + arrow (if unknown) + text
+                    reply_row = QHBoxLayout()
+                    reply_row.setContentsMargins(0, 0, 0, 0)
+                    reply_row.setSpacing(6)
+
+                    spine = ReplySpineWidget(color=spine_color)
+                    reply_row.addWidget(spine, alignment=Qt.AlignmentFlag.AlignBottom)
+
+                    if is_unknown:
+                        reply_avatar = QLabel()
+                        reply_avatar.setFixedSize(18, 18)
+                        reply_avatar.setPixmap(self._make_circular_pixmap(make_avatar_pixmap(18, "#4B5563"), 18))
+                        reply_row.addWidget(reply_avatar)
+
+                        arrow_lbl = QLabel()
+                        arrow_lbl.setFixedSize(14, 14)
+                        arrow_lbl.setPixmap(self._make_reply_arrow_pixmap(14, color=muted_color))
+                        reply_row.addWidget(arrow_lbl)
+
+                        reply_lbl = QLabel("<i>Original message could not be loaded</i>")
+                        reply_lbl.setTextFormat(Qt.TextFormat.RichText)
+                        reply_lbl.setStyleSheet(f"color: {muted_color}; font-size: 12px;")
+                        reply_row.addWidget(reply_lbl, 1)
+                    else:
+                        reply_avatar = QLabel()
+                        reply_avatar.setFixedSize(18, 18)
+                        reply_avatar.setPixmap(self._load_profile_pixmap(reply_user, size=18))
+                        reply_row.addWidget(reply_avatar)
+
+                        reply_lbl = QLabel(
+                            f"<span style='color:{muted_color};font-size:12px;'>"
+                            f"Replying to <b>{html.escape(reply_user)}</b>: "
+                            f"{html.escape(reply_preview)}</span>"
+                        )
+                        reply_lbl.setTextFormat(Qt.TextFormat.RichText)
+                        reply_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                        reply_row.addWidget(reply_lbl, 1)
+
+                    cl.addLayout(reply_row)
+
+                    # Author row aligned beneath the spine with the message author's profile icon
+                    author_row = QHBoxLayout()
+                    author_row.setContentsMargins(4, 0, 0, 0)
+                    author_row.setSpacing(8)
+
+                    author_avatar = QLabel()
+                    author_avatar.setFixedSize(28, 28)
+                    author_avatar.setPixmap(self._load_profile_pixmap(author_name, size=28))
+                    author_row.addWidget(author_avatar)
+
+                    hdr = QLabel(
+                        f"<b>{html.escape(author_name)}</b>  "
+                        f"<span style='color:{muted_color}'>{html.escape(timestamp_str)}</span>"
+                    )
+                    hdr.setTextFormat(Qt.TextFormat.RichText)
+                    author_row.addWidget(hdr, 1)
+                    cl.addLayout(author_row)
+                else:
+                    author_row = QHBoxLayout()
+                    author_row.setContentsMargins(0, 0, 0, 0)
+                    author_row.setSpacing(8)
+
+                    author_avatar = QLabel()
+                    author_avatar.setFixedSize(28, 28)
+                    author_avatar.setPixmap(self._load_profile_pixmap(author_name, size=28))
+                    author_row.addWidget(author_avatar)
+
+                    hdr = QLabel(
+                        f"<b>{html.escape(author_name)}</b>  "
+                        f"<span style='color:{muted_color}'>{html.escape(timestamp_str)}</span>"
+                    )
+                    hdr.setTextFormat(Qt.TextFormat.RichText)
+                    author_row.addWidget(hdr, 1)
+                    cl.addLayout(author_row)
+
                 pings = item.get("pings", [])
                 if isinstance(pings, list) and pings:
                     p_row = QHBoxLayout()
@@ -3651,18 +4156,116 @@ class MatLauncherWindow(QMainWindow):
                         if not isinstance(p, dict):
                             continue
                         bg = p.get("color", "#5865F2") if p.get("type") == "role" else "#5B9BD5"
-                        pl = QLabel(f"@{p.get('name', 'ping')}")
+                        pl = QLabel(f"@{html.escape(str(p.get('name', 'ping')))}")
                         pl.setStyleSheet(
-                            f"background:{bg}; color:#FFF; border-radius:5px; padding:2px 7px; font-weight:600;"
+                            f"background:{html.escape(str(bg), quote=True)}; color:#FFF; "
+                            f"border-radius:5px; padding:2px 7px; font-weight:600;"
                         )
                         p_row.addWidget(pl)
                     p_row.addStretch()
                     cl.addLayout(p_row)
-                body = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", str(item.get("content", "")))
-                bl = QLabel(body)
-                bl.setWordWrap(True)
-                bl.setOpenExternalLinks(True)
-                cl.addWidget(bl)
+
+                raw_content = str(item.get("content", ""))
+                if raw_content:
+                    bl = QLabel(_discord_md_to_qt_html(raw_content))
+                    bl.setWordWrap(True)
+                    bl.setTextFormat(Qt.TextFormat.RichText)
+                    bl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+                    bl.linkActivated.connect(lambda href: webbrowser.open(href) if _is_safe_http_url(href) else None)
+                    cl.addWidget(bl)
+
+                embeds = item.get("embeds")
+                if isinstance(embeds, list):
+                    for emb in embeds:
+                        if not isinstance(emb, dict):
+                            continue
+                        accent = str(emb.get("color") or self.cfg.get("tint", "#8E44AD"))
+                        emb_frame = QFrame()
+                        emb_frame.setStyleSheet(
+                            f"QFrame {{ background: rgba(18, 20, 28, 0.55); border: 1px solid #2B3040; "
+                            f"border-left: 4px solid {html.escape(accent, quote=True)}; border-radius: 10px; }}"
+                        )
+                        el = QVBoxLayout(emb_frame)
+                        el.setContentsMargins(10, 8, 10, 8)
+                        el.setSpacing(4)
+
+                        emb_title = str(emb.get("title") or "").strip()
+                        emb_url = str(emb.get("url") or "").strip()
+                        if emb_title:
+                            t_html = (
+                                f'<a href="{html.escape(emb_url, quote=True)}">{html.escape(emb_title)}</a>'
+                                if _is_safe_http_url(emb_url)
+                                else html.escape(emb_title)
+                            )
+                            tl = QLabel(f"<b>{t_html}</b>")
+                            tl.setTextFormat(Qt.TextFormat.RichText)
+                            tl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+                            tl.linkActivated.connect(
+                                lambda href: webbrowser.open(href) if _is_safe_http_url(href) else None
+                            )
+                            el.addWidget(tl)
+
+                        emb_desc = str(emb.get("description") or "").strip()
+                        if emb_desc:
+                            dl = QLabel(_discord_md_to_qt_html(emb_desc))
+                            dl.setWordWrap(True)
+                            dl.setTextFormat(Qt.TextFormat.RichText)
+                            dl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+                            dl.linkActivated.connect(
+                                lambda href: webbrowser.open(href) if _is_safe_http_url(href) else None
+                            )
+                            el.addWidget(dl)
+
+                        raw_img = emb.get("image") or emb.get("thumbnail")
+                        img_url = (raw_img.get("url", "") if isinstance(raw_img, dict) else str(raw_img or "")).strip()
+                        is_video = str(emb.get("media_type") or "").lower() == "video" or (
+                            Path(urlparse(emb_url).path).suffix.lower() in VIDEO_EXTS
+                        )
+                        if img_url:
+                            cached_img = _cache_announcement_media(img_url)
+                            pm = QPixmap(str(cached_img)) if cached_img else QPixmap()
+                            if not pm.isNull():
+                                img_lbl = QLabel()
+                                img_lbl.setPixmap(
+                                    pm.scaledToWidth(360, Qt.TransformationMode.SmoothTransformation)
+                                )
+                                el.addWidget(img_lbl)
+                        if is_video and _is_safe_http_url(emb_url):
+                            watch_btn = SmoothButton("Open Video in Browser")
+                            watch_btn.setProperty("class", "ghost")
+                            watch_btn.clicked.connect(lambda _, u=emb_url: webbrowser.open(u))
+                            el.addWidget(watch_btn)
+
+                        cl.addWidget(emb_frame)
+
+                attachments = item.get("attachments")
+                if isinstance(attachments, list) and attachments:
+                    att_row = QHBoxLayout()
+                    att_row.setSpacing(6)
+                    for att in attachments:
+                        if not isinstance(att, dict):
+                            continue
+                        att_url = str(att.get("url") or "").strip()
+                        if not _is_safe_http_url(att_url):
+                            continue
+                        fname = str(att.get("filename") or Path(urlparse(att_url).path).name or "attachment")
+                        ext = Path(urlparse(att_url).path).suffix.lower()
+                        ctype = str(att.get("content_type") or "").lower()
+                        if ctype.startswith("image/") or ext in IMAGE_EXTS:
+                            cached_img = _cache_announcement_media(att_url)
+                            pm = QPixmap(str(cached_img)) if cached_img else QPixmap()
+                            if not pm.isNull():
+                                p_lbl = QLabel()
+                                p_lbl.setPixmap(pm.scaledToWidth(260, Qt.TransformationMode.SmoothTransformation))
+                                att_row.addWidget(p_lbl)
+                                continue
+                        btn = SmoothButton(f"Open {fname}")
+                        btn.setProperty("class", "ghost")
+                        btn.clicked.connect(lambda _, u=att_url: webbrowser.open(u))
+                        att_row.addWidget(btn)
+                    att_row.addStretch()
+                    cl.addLayout(att_row)
+
                 lay.addWidget(card)
             lay.addStretch()
             area.setWidget(container)
